@@ -1,0 +1,873 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
+<meta name="theme-color" content="#000000">
+<link rel="icon" href="data:,">
+<title>The Death of a Star</title>
+<style>
+*{margin:0;padding:0;box-sizing:border-box}
+html,body{width:100%;height:100%;overflow:hidden;background:#000;user-select:none;-webkit-user-select:none;overscroll-behavior:none}
+canvas{position:fixed;inset:0;width:100vw;height:100vh;display:block;touch-action:none;cursor:grab}
+canvas.held{cursor:grabbing}
+#hint{
+  position:fixed;left:50%;bottom:clamp(22px,4.5vh,44px);transform:translateX(-50%);
+  font-family:Georgia,"Times New Roman",serif;font-style:italic;
+  font-size:clamp(13px,1.5vw,16px);letter-spacing:0.14em;white-space:nowrap;
+  color:rgba(255,244,230,0.78);text-shadow:0 1px 14px rgba(0,0,0,0.92),0 0 28px rgba(120,180,255,0.22);
+  pointer-events:none;opacity:0;transition:opacity 1.8s cubic-bezier(.22,1,.36,1);z-index:2;
+}
+#hint.vis{opacity:1}
+#hint.gone{opacity:0}
+#fs{
+  position:fixed;top:max(14px,env(safe-area-inset-top));right:max(14px,env(safe-area-inset-right));
+  width:34px;height:34px;padding:7px;border:0;background:none;color:rgba(255,248,238,0.34);
+  cursor:pointer;z-index:3;transition:color .35s ease,transform .35s ease;
+  -webkit-tap-highlight-color:transparent;outline:none;
+}
+#fs:hover,#fs:focus-visible{color:rgba(255,248,238,0.85);transform:scale(1.08)}
+#fs svg{width:100%;height:100%;display:block;stroke:currentColor;fill:none;stroke-width:1.6;stroke-linecap:round;stroke-linejoin:round}
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<div id="hint">Drag or move to fly &middot; Hold to freeze time</div>
+<button id="fs" type="button" aria-label="Toggle fullscreen">
+  <svg viewBox="0 0 24 24"><path d="M8 3H4a1 1 0 0 0-1 1v4M16 3h4a1 1 0 0 1 1 1v4M8 21H4a1 1 0 0 1-1-1v-4M16 21h4a1 1 0 0 0 1-1v-4"/></svg>
+</button>
+<script>
+(() => {
+"use strict";
+
+const canvas = document.getElementById("c");
+const hintEl = document.getElementById("hint");
+const fsBtn = document.getElementById("fs");
+
+const gl = canvas.getContext("webgl2", {
+  alpha: false,
+  antialias: false,
+  depth: false,
+  stencil: false,
+  powerPreference: "high-performance",
+  preserveDrawingBuffer: false,
+});
+
+if (!gl) {
+  document.body.style.color = "#ddd";
+  document.body.style.fontFamily = "Georgia,serif";
+  document.body.style.display = "grid";
+  document.body.style.placeItems = "center";
+  document.body.textContent = "WebGL2 is required to experience The Death of a Star.";
+  return;
+}
+
+const isMobile = /Mobi|Android|iPhone|iPad|iPod/i.test(navigator.userAgent) || (navigator.maxTouchPoints > 1 && window.innerWidth < 1024);
+const extColorFloat = gl.getExtension("EXT_color_buffer_float");
+const extFloatLinear = gl.getExtension("OES_texture_float_linear");
+const useHDR = Boolean(extColorFloat);
+
+fsBtn.addEventListener("click", (e) => {
+  e.stopPropagation();
+  if (!document.fullscreenElement) {
+    document.documentElement.requestFullscreen?.().catch(() => {});
+  } else {
+    document.exitFullscreen?.().catch(() => {});
+  }
+});
+
+let hintDismissed = false;
+function dismissHint() {
+  if (hintDismissed) return;
+  hintDismissed = true;
+  hintEl.classList.remove("vis");
+  hintEl.classList.add("gone");
+}
+setTimeout(() => { if (!hintDismissed) hintEl.classList.add("vis"); }, 450);
+setTimeout(() => { dismissHint(); }, 6000);
+
+function buildNoise3D(N) {
+  const data = new Uint8Array(N * N * N * 4);
+
+  function hash3(x, y, z, s) {
+    let h = Math.imul(x, 374761393) ^ Math.imul(y, 668265263) ^ Math.imul(z, 2147483647) ^ Math.imul(s, 1597334677);
+    h = Math.imul(h ^ (h >>> 13), 1274126177);
+    return ((h ^ (h >>> 16)) >>> 0) / 4294967296;
+  }
+
+  function fade(t) { return t * t * t * (t * (t * 6 - 15) + 10); }
+  function lerp(a, b, t) { return a + (b - a) * t; }
+
+  function tileValueNoise(x, y, z, period, seed) {
+    const xi = Math.floor(x), yi = Math.floor(y), zi = Math.floor(z);
+    const xf = fade(x - xi), yf = fade(y - yi), zf = fade(z - zi);
+    const x0 = ((xi % period) + period) % period;
+    const y0 = ((yi % period) + period) % period;
+    const z0 = ((zi % period) + period) % period;
+    const x1 = (x0 + 1) % period;
+    const y1 = (y0 + 1) % period;
+    const z1 = (z0 + 1) % period;
+
+    const c000 = hash3(x0, y0, z0, seed);
+    const c100 = hash3(x1, y0, z0, seed);
+    const c010 = hash3(x0, y1, z0, seed);
+    const c110 = hash3(x1, y1, z0, seed);
+    const c001 = hash3(x0, y0, z1, seed);
+    const c101 = hash3(x1, y0, z1, seed);
+    const c011 = hash3(x0, y1, z1, seed);
+    const c111 = hash3(x1, y1, z1, seed);
+
+    return lerp(
+      lerp(lerp(c000, c100, xf), lerp(c010, c110, xf), yf),
+      lerp(lerp(c001, c101, xf), lerp(c011, c111, xf), yf),
+      zf
+    );
+  }
+
+  function tileWorley(x, y, z, period, seed) {
+    const xi = Math.floor(x), yi = Math.floor(y), zi = Math.floor(z);
+    let minD = 9.0;
+    let secD = 9.0;
+    for (let dz = -1; dz <= 1; dz++) {
+      const cz = ((zi + dz) % period + period) % period;
+      for (let dy = -1; dy <= 1; dy++) {
+        const cy = ((yi + dy) % period + period) % period;
+        for (let dx = -1; dx <= 1; dx++) {
+          const cx = ((xi + dx) % period + period) % period;
+          const px = xi + dx + hash3(cx, cy, cz, seed);
+          const py = yi + dy + hash3(cx, cy, cz, seed + 17);
+          const pz = zi + dz + hash3(cx, cy, cz, seed + 37);
+          const rx = px - x, ry = py - y, rz = pz - z;
+          const d = rx * rx + ry * ry + rz * rz;
+          if (d < minD) { secD = minD; minD = d; }
+          else if (d < secD) { secD = d; }
+        }
+      }
+    }
+    return [Math.sqrt(minD), Math.sqrt(secD)];
+  }
+
+  let idx = 0;
+  for (let z = 0; z < N; z++) {
+    const fz = z / N;
+    for (let y = 0; y < N; y++) {
+      const fy = y / N;
+      for (let x = 0; x < N; x++) {
+        const fx = x / N;
+
+        const n1 = tileValueNoise(fx * 4, fy * 4, fz * 4, 4, 11);
+        const n2 = tileValueNoise(fx * 8, fy * 8, fz * 8, 8, 23);
+        const n3 = tileValueNoise(fx * 16, fy * 16, fz * 16, 16, 41);
+        const n4 = tileValueNoise(fx * 32, fy * 32, fz * 32, 32, 79);
+        const fbm = n1 * 0.52 + n2 * 0.26 + n3 * 0.14 + n4 * 0.08;
+
+        const w1 = tileWorley(fx * 5, fy * 5, fz * 5, 5, 101);
+        const w2 = tileWorley(fx * 10, fy * 10, fz * 10, 10, 151);
+        const cellRidge = Math.max(0, Math.min(1, (1.0 - w1[0] * 0.92) * 0.65 + (1.0 - w2[0] * 0.92) * 0.35));
+
+        const r1 = 1.0 - Math.abs(n1 * 2.0 - 1.0);
+        const r2 = 1.0 - Math.abs(n2 * 2.0 - 1.0);
+        const r3 = 1.0 - Math.abs(n3 * 2.0 - 1.0);
+        const edge = Math.max(0, Math.min(1, 1.0 - (w1[1] - w1[0]) * 2.4));
+        const ridged = Math.max(0, Math.min(1, (r1 * r1 * 0.45 + r2 * r2 * 0.35 + r3 * r3 * 0.20) * 0.72 + edge * 0.35));
+
+        const nB = tileValueNoise(fx * 6 + 1.3, fy * 6 + 2.7, fz * 6 + 0.9, 6, 211);
+        const nC = tileValueNoise(fx * 12, fy * 12, fz * 12, 12, 263);
+        const erode = Math.max(0, Math.min(1, nB * 0.62 + nC * 0.38));
+
+        data[idx++] = Math.round(fbm * 255);
+        data[idx++] = Math.round(cellRidge * 255);
+        data[idx++] = Math.round(ridged * 255);
+        data[idx++] = Math.round(erode * 255);
+      }
+    }
+  }
+  return data;
+}
+
+const TEX3D_SIZE = 64;
+const tNoiseStart = performance.now();
+const noiseData = buildNoise3D(TEX3D_SIZE);
+const tex3D = gl.createTexture();
+gl.bindTexture(gl.TEXTURE_3D, tex3D);
+gl.texImage3D(gl.TEXTURE_3D, 0, gl.RGBA8, TEX3D_SIZE, TEX3D_SIZE, TEX3D_SIZE, 0, gl.RGBA, gl.UNSIGNED_BYTE, noiseData);
+gl.texParameteri(gl.TEXTURE_3D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+gl.texParameteri(gl.TEXTURE_3D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+gl.texParameteri(gl.TEXTURE_3D, gl.TEXTURE_WRAP_S, gl.REPEAT);
+gl.texParameteri(gl.TEXTURE_3D, gl.TEXTURE_WRAP_T, gl.REPEAT);
+gl.texParameteri(gl.TEXTURE_3D, gl.TEXTURE_WRAP_R, gl.REPEAT);
+const noiseGenMs = performance.now() - tNoiseStart;
+
+const VS_FULLSCREEN = "#version 300 es\nprecision highp float;\nout vec2 vUv;\nvoid main() {\n  vec2 p = vec2((gl_VertexID << 1) & 2, gl_VertexID & 2);\n  vUv = p;\n  gl_Position = vec4(p * 2.0 - 1.0, 0.0, 1.0);\n}";
+const FS_SCENE = "#version 300 es\nprecision highp float;\nprecision highp sampler3D;\n\nin vec2 vUv;\nout vec4 fragColor;\n\nuniform sampler3D uNoise3D;\nuniform vec2 uRes;\nuniform float uTime;\nuniform float uRealTime;\nuniform float uTimeScale;\nuniform float uQuality;\nuniform vec3 uCamPos;\nuniform vec3 uCamRight;\nuniform vec3 uCamUp;\nuniform vec3 uCamFwd;\n\nconst float PI = 3.14159265359;\nconst float TAU = 6.28318530718;\n\nfloat hash12(vec2 p) {\n  vec3 p3 = fract(vec3(p.xyx) * 0.1031);\n  p3 += dot(p3, p3.yzx + 33.33);\n  return fract((p3.x + p3.y) * p3.z);\n}\n\nvec3 hash33(vec3 p3) {\n  p3 = fract(p3 * vec3(0.1031, 0.1030, 0.0973));\n  p3 += dot(p3, p3.yxz + 33.33);\n  return fract((p3.xxy + p3.yxx) * p3.zyx);\n}\n\nmat2 rot2(float a) {\n  float c = cos(a), s = sin(a);\n  return mat2(c, -s, s, c);\n}\n\nvec3 blackbody(float temp) {\n  float t = clamp(temp, 1200.0, 28000.0) / 1000.0;\n  vec3 c;\n  c.r = t <= 6.6 ? 1.0 : clamp(1.292936 * pow(max(t - 6.0, 0.001), -0.133204), 0.0, 1.0);\n  c.g = t <= 6.6\n    ? clamp(0.390081 * log(max(t, 0.01)) - 0.631841, 0.0, 1.0)\n    : clamp(1.129891 * pow(max(t - 6.0, 0.001), -0.075515), 0.0, 1.0);\n  c.b = t >= 6.6 ? 1.0 : (t <= 1.9 ? 0.0 : clamp(0.543206 * log(max(t - 1.0, 0.01)) - 1.196254, 0.0, 1.0));\n  return pow(max(c, 0.0), vec3(2.2));\n}\n\nvec3 sampleStarfield(vec3 rd) {\n  vec3 col = vec3(0.002, 0.003, 0.0065);\n\n  vec3 galDir = normalize(vec3(0.35, 0.85, -0.39));\n  float galLat = abs(dot(rd, galDir));\n  float band = exp(-galLat * galLat * 14.0);\n  vec4 gn = texture(uNoise3D, rd * 1.15 + vec3(0.2, 0.4, 0.1));\n  vec4 gn2 = texture(uNoise3D, rd * 2.6 - vec3(0.1, 0.3, 0.5));\n  float dustLane = smoothstep(0.32, 0.72, gn.r * 0.6 + gn2.a * 0.4);\n  col += band * vec3(0.022, 0.030, 0.058) * (0.4 + 0.9 * gn.g) * (1.0 - 0.55 * dustLane);\n  col += band * vec3(0.028, 0.014, 0.026) * pow(max(gn2.b, 0.0), 2.5);\n\n  for (int layer = 0; layer < 3; layer++) {\n    float scale = layer == 0 ? 78.0 : (layer == 1 ? 155.0 : 280.0);\n    vec3 p = rd * scale;\n    vec3 id = floor(p);\n    vec3 f = fract(p) - 0.5;\n    vec3 rnd = hash33(id + float(layer) * 41.7);\n    float prob = layer == 0 ? 0.915 : (layer == 1 ? 0.945 : 0.968);\n    if (rnd.x > prob) {\n      vec3 offset = (rnd - 0.5) * 0.62;\n      float d = length(f - offset);\n      float bright = pow(max((rnd.x - prob) / (1.0 - prob), 0.0), 1.6);\n      float core = exp(-d * d * (layer == 0 ? 52.0 : 76.0));\n      float halo = exp(-d * 12.0) * 0.16;\n      float temp = mix(2800.0, 22000.0, rnd.y * rnd.y);\n      vec3 scol = mix(vec3(1.0), blackbody(temp), 0.72);\n      col += scol * (core * 2.2 + halo) * (0.45 + 2.0 * bright) * (layer == 0 ? 1.0 : (layer == 1 ? 0.65 : 0.35));\n    }\n  }\n  return col;\n}\n\nvec2 intersectSphere(vec3 ro, vec3 rd, float r) {\n  float b = dot(ro, rd);\n  float c = dot(ro, ro) - r * r;\n  float h = b * b - c;\n  if (h < 0.0) return vec2(-1.0);\n  h = sqrt(h);\n  return vec2(-b - h, -b + h);\n}\n\nvoid main() {\n  vec2 ndc = vUv * 2.0 - 1.0;\n  float aspect = uRes.x / max(uRes.y, 1.0);\n  float fov = 1.15;\n  vec3 ro = uCamPos;\n  vec3 rd = normalize(uCamFwd + ndc.x * aspect * 0.58 * fov * uCamRight + ndc.y * 0.58 * fov * uCamUp);\n\n  float T = mod(uTime, 210.0);\n\n  float loopFade = 1.0 - smoothstep(203.0, 209.8, T);\n  float introFade = smoothstep(0.0, 2.0, T);\n\n  float starPresence = (1.0 - smoothstep(51.4, 53.0, T)) * introFade + smoothstep(204.5, 209.8, T);\n  float implosion = smoothstep(42.0, 51.4, T) * (1.0 - smoothstep(51.4, 53.5, T));\n\n  // Calibrated neutrino / Cherenkov flash: searing blue-white core + crisp expanding ring\n  float bounceFlash = exp(-pow((T - 52.1) / 1.15, 2.0)) * 2.1 + exp(-pow((T - 53.8) / 3.2, 2.0)) * 0.55;\n\n  float expAge = max(0.0, T - 51.8);\n  float nebulaActive = smoothstep(51.8, 56.0, T) * loopFade;\n  // Sedov-Taylor expansion bounded so camera stays framed around & inside the cathedral\n  float shockR = 0.85 + 7.6 * (1.0 - exp(-pow(expAge / 28.0, 0.78)));\n  float cavityR = shockR * (0.24 + 0.30 * smoothstep(95.0, 175.0, T));\n\n  float jetStrength = smoothstep(100.0, 112.0, T) * (1.0 - smoothstep(154.0, 172.0, T)) * loopFade;\n\n  float gwStrength = (smoothstep(51.5, 54.0, T) * exp(-max(0.0, T - 53.0) * 0.08) * 0.85\n                   + smoothstep(104.0, 116.0, T) * (1.0 - smoothstep(152.0, 168.0, T)) * 1.0) * loopFade;\n\n  float pulsarPresence = smoothstep(138.0, 158.0, T) * loopFade;\n  float pulsarBeams = smoothstep(148.0, 162.0, T) * loopFade;\n\n  float tClosest = max(0.0, -dot(ro, rd));\n  vec3 closestPt = ro + rd * tClosest;\n  float impactB = length(closestPt);\n  float camDist = length(ro);\n\n  float einsteinR = 0.0;\n  einsteinR += implosion * 0.62;\n  einsteinR += smoothstep(51.5, 58.0, T) * (0.24 + 0.34 * gwStrength + 0.16 * pulsarPresence) * loopFade;\n\n  vec3 lensedRd = rd;\n  if (einsteinR > 0.001 && dot(-ro, rd) > 0.0) {\n    vec3 perp = closestPt / max(impactB, 0.0001);\n    float bend = (einsteinR * einsteinR) / (impactB * impactB + 0.14);\n    bend = min(bend, 1.35);\n    float phi = atan(dot(closestPt, uCamUp), dot(closestPt, uCamRight));\n    float gwWave = sin(impactB * 4.2 - T * 4.6) * cos(2.0 * phi + T * 0.65) * exp(-impactB * 0.22);\n    lensedRd = normalize(rd - perp * (bend * 0.45 + gwStrength * gwWave * 0.09));\n  }\n\n  vec3 col = sampleStarfield(lensedRd);\n\n  // Einstein ring gravitational caustic shimmer\n  if (einsteinR > 0.05 && dot(-ro, rd) > 0.0) {\n    float ringDist = abs(impactB - einsteinR * 1.35);\n    float ringGlow = exp(-ringDist * ringDist * 45.0) * (0.35 * implosion + 0.55 * gwStrength + 0.26 * pulsarPresence);\n    col += vec3(0.45, 0.78, 1.25) * ringGlow;\n  }\n\n  // ==========================================================\n  // PHASE 1 & 2a: BOILING RED SUPERGIANT + ARCHING PROMINENCES\n  // ==========================================================\n  if (starPresence > 0.005) {\n    float breath = 1.0 + 0.022 * sin(T * 1.15) + 0.012 * sin(T * 2.7);\n    float starR = mix(1.52 * breath, 0.32, pow(implosion, 1.65));\n    if (T > 203.0) starR = mix(0.45, 1.52, smoothstep(204.5, 209.8, T));\n\n    float coronaR = starR * (1.82 - 0.32 * implosion);\n    vec2 hitC = intersectSphere(ro, rd, coronaR);\n    vec2 hitS = intersectSphere(ro, rd, starR);\n\n    float starSurfaceT = hitS.x > 0.0 ? hitS.x : 1e6;\n    bool insideStar = length(ro) < starR;\n\n    // Distinct arching magnetic coronal prominence loops (clean contrast, no washed-out haze)\n    if (hitC.y > 0.0) {\n      float t0 = max(0.0, hitC.x);\n      float t1 = min(hitC.y, starSurfaceT);\n      if (t1 > t0) {\n        int cSteps = int(mix(18.0, 28.0, uQuality));\n        float dt = (t1 - t0) / float(cSteps);\n        float jitter = hash12(gl_FragCoord.xy + fract(uRealTime) * 31.0);\n        float t = t0 + dt * jitter;\n        vec3 cAccum = vec3(0.0);\n        float cTrans = 1.0;\n\n        for (int i = 0; i < 30; i++) {\n          if (i >= cSteps || cTrans < 0.05) break;\n          vec3 p = ro + rd * t;\n          float r = length(p);\n          float h = clamp((r - starR) / max(coronaR - starR, 0.001), 0.0, 1.0);\n\n          vec3 q = p / max(starR, 0.25);\n          q.xz = rot2(T * 0.08 + h * 0.75) * q.xz;\n          vec3 flow = q * (0.55 + implosion * 0.85) - normalize(p) * (T * 0.14 - implosion * 2.2);\n          vec4 n1 = texture(uNoise3D, flow * 0.58);\n          vec4 n2 = texture(uNoise3D, flow * 1.35 + vec3(0.0, T * 0.07, 0.0));\n\n          // Crisp magnetic prominence filaments & eruptions\n          float arch = smoothstep(0.56, 0.88, n1.b * 0.65 + n2.g * 0.35);\n          float rimHaze = pow(1.0 - h, 4.2) * 0.35;\n          float flare = pow(arch, 1.8) * pow(1.0 - h, 1.5) * 1.85;\n          float dens = (rimHaze + flare) * starPresence;\n\n          vec3 pCol = mix(vec3(2.1, 0.58, 0.08), vec3(1.1, 0.14, 0.03), h);\n          pCol = mix(pCol, vec3(0.55, 0.22, 1.05), implosion * 0.65);\n          float preFlash = smoothstep(49.5, 51.4, T);\n          pCol = mix(pCol, vec3(0.65, 0.95, 1.8), preFlash * n2.b);\n\n          float a = 1.0 - exp(-dens * dt * 0.65);\n          cAccum += cTrans * pCol * a * 1.25;\n          cTrans *= (1.0 - a * 0.65);\n          t += dt;\n        }\n        col = col * cTrans + cAccum;\n      }\n    }\n\n    // Boiling Red Supergiant Photosphere with dramatic dark-crimson lanes & golden-white upwellings\n    if (hitS.x > 0.0 && !insideStar) {\n      vec3 p = ro + rd * hitS.x;\n      vec3 n = normalize(p);\n      float ndv = max(dot(n, -rd), 0.0);\n\n      vec3 sp = n;\n      sp.xz = rot2(T * 0.055) * sp.xz;\n      vec3 sp2 = n;\n      sp2.yz = rot2(-T * 0.035) * sp2.yz;\n\n      vec4 cell1 = texture(uNoise3D, sp * 1.55 + vec3(0.0, T * 0.045, T * 0.02));\n      vec4 cell2 = texture(uNoise3D, sp2 * 3.15 + vec3(cell1.r * 0.35, -T * 0.07, cell1.g * 0.35));\n      vec4 cell3 = texture(uNoise3D, sp * 6.2 + vec3(T * 0.05, cell2.b * 0.25, 0.0));\n\n      float gran = cell1.g * 0.52 + cell2.g * 0.32 + cell3.r * 0.16;\n      float hotCell = smoothstep(0.36, 0.86, gran);\n      float darkLane = smoothstep(0.42, 0.14, cell1.g * 0.65 + cell2.b * 0.35);\n\n      float temp = mix(1750.0, 5400.0, pow(hotCell, 1.35)) - darkLane * 450.0;\n      temp = mix(temp, 1550.0, implosion * 0.72);\n      vec3 surfCol = blackbody(temp) * mix(0.18, 2.85, pow(hotCell, 1.65));\n\n      float limbDark = mix(0.22, 1.0, pow(ndv, 0.62));\n      float rimGlow = pow(1.0 - ndv, 3.8);\n      surfCol *= limbDark;\n      surfCol += vec3(1.65, 0.36, 0.05) * rimGlow * (1.0 - 0.5 * implosion);\n\n      float crackAmt = smoothstep(47.8, 51.4, T);\n      if (crackAmt > 0.0) {\n        float crack = smoothstep(0.70 - crackAmt * 0.30, 0.90 - crackAmt * 0.16, cell2.b * 0.6 + cell3.b * 0.4);\n        surfCol += vec3(0.85, 1.45, 2.6) * crack * crackAmt * 4.5;\n      }\n\n      col = mix(col, surfCol, starPresence);\n    }\n  }\n\n  // ==========================================================\n  // PHASE 2b: BLINDING BLUE-WHITE NEUTRINO / CHERENKOV FLASH\n  // ==========================================================\n  if (bounceFlash > 0.005 || (T > 51.3 && T < 64.0)) {\n    float flashCore = exp(-impactB * impactB * (2.6 / (0.22 + bounceFlash * 0.45))) * bounceFlash;\n    float ringAge = max(0.0, T - 51.4);\n    float cRingR = 0.35 + ringAge * 1.15;\n    float cRing = exp(-pow((impactB - cRingR) / (0.16 + ringAge * 0.045), 2.0)) * exp(-ringAge * 0.32);\n    vec3 cherenkovCol = vec3(0.45, 0.82, 1.55) * flashCore * 1.45\n                      + vec3(0.95, 0.98, 1.25) * pow(max(flashCore, 0.0), 2.2) * 0.85\n                      + vec3(0.18, 0.88, 1.45) * cRing * 1.65;\n    if (dot(-ro, rd) > -0.2 || camDist < cRingR + 1.5) {\n      col += cherenkovCol * loopFade;\n    }\n  }\n\n  float spinPhase = T * 24.0;\n  float jetPrecess = T * 0.24;\n  vec3 jetAxis = normalize(vec3(sin(jetPrecess) * 0.58 + 0.28, 0.74, cos(jetPrecess) * 0.45));\n\n  vec3 pAxis = normalize(vec3(\n    sin(spinPhase) * 0.88,\n    cos(spinPhase * 0.13) * 0.36 + 0.12,\n    cos(spinPhase) * 0.88\n  ));\n\n  // ==========================================================\n  // PHASE 3..5: 3D VOLUMETRIC IONIZED FILAMENTS & SHOCK-SHEETS\n  // Energy-conserving volumetric raymarch with rich dark voids & vivid O-III / H-alpha / S-II filaments\n  // ==========================================================\n  if (nebulaActive > 0.005) {\n    float outerR = shockR * 1.18;\n    vec2 hitN = intersectSphere(ro, rd, outerR);\n    if (hitN.y > 0.0) {\n      float t0 = max(0.05, hitN.x);\n      float t1 = hitN.y;\n      float marchLen = t1 - t0;\n\n      int steps = int(mix(40.0, 60.0, uQuality));\n      float dt = marchLen / float(steps);\n      float jitter = hash12(gl_FragCoord.xy + fract(uRealTime * 0.7) * 53.0);\n      float t = t0 + dt * jitter;\n\n      vec3 nebAccum = vec3(0.0);\n      float nebTrans = 1.0;\n\n      float breakoutBoost = smoothstep(52.0, 60.0, T) * (1.0 - smoothstep(95.0, 145.0, T));\n      float cathedralPhase = smoothstep(138.0, 175.0, T);\n\n      for (int i = 0; i < 64; i++) {\n        if (i >= steps || nebTrans < 0.04) break;\n        vec3 p = ro + rd * t;\n        float r = length(p);\n        vec3 dir = p / max(r, 0.0001);\n\n        float uR = (r - cavityR) / max(shockR - cavityR, 0.35);\n\n        if (uR > -0.08 && uR < 1.14) {\n          float shellEnv = smoothstep(-0.06, 0.24, uR) * smoothstep(1.12, 0.72, uR);\n          float outerSheet = exp(-pow((uR - 0.94) / 0.065, 2.0));\n\n          // Comoving Lagrangian coordinates so filaments expand naturally\n          float comoveScale = 1.0 / (0.85 + shockR * 0.26);\n          vec3 q = p * comoveScale;\n          q.xz = rot2(0.04 * expAge * 0.05) * q.xz;\n\n          vec4 nBase = texture(uNoise3D, q * 0.36 - dir * (expAge * 0.008));\n          vec3 warp = (nBase.rgb - 0.5) * 0.52;\n          vec4 nFil = texture(uNoise3D, q * 0.85 + warp - dir * (expAge * 0.015));\n          vec4 nFine = texture(uNoise3D, q * 1.85 - warp * 0.6);\n\n          // High-contrast Rayleigh-Taylor fingers & wispy filament webs with dark transparent voids\n          float ridge = smoothstep(0.55, 0.90, nFil.b * 0.58 + nFine.g * 0.42);\n          float clump = smoothstep(0.38, 0.82, nBase.r * 0.6 + nFil.g * 0.4);\n          float filament = pow(ridge, 2.2) * (0.18 + 1.10 * clump);\n\n          // Translucent ionized O-III outer shock-sheet\n          float sheet = outerSheet * pow(smoothstep(0.48, 0.88, nFine.b * 0.7 + nBase.g * 0.3), 1.8);\n\n          float jetAlign = abs(dot(dir, jetAxis));\n          float jetTunnel = 1.0 - smoothstep(0.92, 0.992, jetAlign) * jetStrength * 0.65;\n\n          float density = (filament * shellEnv * 1.35 + sheet * 0.95) * jetTunnel * nebulaActive;\n          density *= mix(1.0, 0.62, cathedralPhase);\n\n          if (density > 0.006) {\n            // Vivid Hubble/JWST narrowband palette: O-III cyan-teal, H-alpha crimson-magenta, S-II molten gold\n            vec3 colOIII = vec3(0.02, 0.82, 1.22);\n            vec3 colHa   = vec3(1.22, 0.06, 0.24);\n            vec3 colSII  = vec3(1.28, 0.48, 0.04);\n\n            vec3 emit = mix(colHa, colSII, smoothstep(0.34, 0.74, nBase.a));\n            float o3Weight = clamp(smoothstep(0.56, 0.96, uR) * 0.75 + sheet * 0.95 + smoothstep(0.66, 0.90, nFine.b) * 0.30, 0.0, 1.0);\n            emit = mix(emit, colOIII, o3Weight);\n\n            // Inner breakout ionization glow\n            float hotShock = exp(-max(uR, 0.0) * 3.2) * breakoutBoost * 0.65;\n            emit += vec3(0.55, 0.82, 1.25) * hotShock;\n\n            // Phase 4: Relativistic jet bow-shock heating where jets pierce the nebula\n            if (jetStrength > 0.01) {\n              float bowShock = pow(smoothstep(0.86, 0.985, jetAlign), 2.8) * jetStrength;\n              emit += vec3(0.82, 0.42, 1.65) * bowShock * 1.8;\n            }\n\n            // Phase 5: Spinning Millisecond Pulsar lighthouse beams illuminate the 3D nebula walls\n            if (pulsarBeams > 0.01) {\n              float beamDot = abs(dot(dir, pAxis));\n              float beamHit = pow(smoothstep(0.80, 0.994, beamDot), 4.5) * pulsarBeams;\n              emit += vec3(0.45, 0.82, 1.75) * beamHit * 2.2;\n            }\n\n            float spine = smoothstep(0.35, 0.88, nFil.b);\n            emit *= (0.55 + 1.15 * spine);\n\n            // Energy-conserving volumetric integration (never clips to flat white!)\n            float stepAlpha = 1.0 - exp(-density * dt * 0.28);\n            nebAccum += nebTrans * emit * stepAlpha * 1.38;\n            nebTrans *= (1.0 - stepAlpha * 0.76);\n          }\n        }\n        t += dt;\n      }\n\n      col = col * nebTrans + nebAccum;\n    }\n  }\n\n  // ==========================================================\n  // PHASE 4: SWEEPING RELATIVISTIC POLAR JETS\n  // ==========================================================\n  if (jetStrength > 0.005) {\n    float maxJetLen = shockR * 1.85 + 3.5;\n    vec2 hitJ = intersectSphere(ro, rd, maxJetLen);\n    if (hitJ.y > 0.0) {\n      float t0 = max(0.05, hitJ.x);\n      float t1 = hitJ.y;\n      int jSteps = int(mix(28.0, 42.0, uQuality));\n      float dt = (t1 - t0) / float(jSteps);\n      float t = t0 + dt * 0.5;\n      vec3 jetAccum = vec3(0.0);\n\n      for (int i = 0; i < 44; i++) {\n        if (i >= jSteps) break;\n        vec3 p = ro + rd * t;\n        float z = dot(p, jetAxis);\n        float az = abs(z);\n        vec3 radial = p - jetAxis * z;\n        float dAxis = length(radial);\n\n        float jetR = 0.055 + pow(az, 0.72) * 0.075;\n        if (dAxis < jetR * 4.2 && az > 0.1) {\n          float core = exp(-pow(dAxis / max(jetR * 0.48, 0.01), 2.0));\n          float sheath = exp(-pow(dAxis / max(jetR * 1.85, 0.02), 2.0));\n\n          vec3 jSample = p * 0.42 - jetAxis * (sign(z) * T * 2.6);\n          vec4 jn = texture(uNoise3D, jSample);\n          float helix = 0.55 + 0.85 * jn.b;\n          float lenFade = exp(-az / max(maxJetLen * 0.62, 1.0)) * smoothstep(0.1, 0.5, az);\n\n          vec3 jCol = vec3(0.95, 1.15, 1.85) * core * 2.85\n                    + vec3(0.58, 0.28, 1.65) * sheath * helix * 1.05;\n          jetAccum += jCol * lenFade * dt * jetStrength * 1.05;\n        }\n        t += dt;\n      }\n      col += jetAccum;\n    }\n  }\n\n  // ==========================================================\n  // PHASE 5: EXPOSED SPINNING MILLISECOND PULSAR + WIND TORUS + SILKY LIGHTHOUSE BEAMS\n  // ==========================================================\n  if (pulsarPresence > 0.005) {\n    if (dot(-ro, rd) > 0.0) {\n      float coreDot = exp(-impactB * impactB * 190.0);\n      float coreHalo = exp(-impactB * 4.8);\n      float pulse = 0.85 + 0.25 * sin(spinPhase * 2.0);\n      col += (vec3(1.5, 1.85, 2.6) * coreDot * 3.4 + vec3(0.28, 0.62, 1.38) * coreHalo * 0.72) * pulsarPresence * pulse;\n    }\n\n    vec3 torusAxis = normalize(vec3(0.18, 0.96, -0.21));\n    float denom = dot(rd, torusAxis);\n    if (abs(denom) > 0.001) {\n      float tPlane = -dot(ro, torusAxis) / denom;\n      if (tPlane > 0.05 && tPlane < 18.0) {\n        vec3 hp = ro + rd * tPlane;\n        float hr = length(hp);\n        if (hr > 0.16 && hr < 3.2) {\n          vec4 tn = texture(uNoise3D, hp * 1.15 - normalize(hp) * (T * 0.55));\n          float wisp1 = exp(-pow((hr - 0.75) / 0.22, 2.0));\n          float wisp2 = exp(-pow((hr - 1.45) / 0.36, 2.0)) * 0.55;\n          float ripple = 0.55 + 0.45 * sin(hr * 11.0 - T * 4.5 + tn.r * 3.0);\n          vec3 torusCol = vec3(0.25, 0.68, 1.48) * (wisp1 + wisp2) * ripple * (0.5 + 0.7 * tn.b);\n          col += torusCol * pulsarPresence * 0.85;\n        }\n      }\n    }\n\n    // Silky, grain-free twin sweeping lighthouse beams (analytic ray-axis closest approach + smooth integration)\n    if (pulsarBeams > 0.005) {\n      vec2 hitB = intersectSphere(ro, rd, shockR * 1.2 + 2.5);\n      if (hitB.y > 0.0) {\n        float t0 = max(0.05, hitB.x);\n        float t1 = hitB.y;\n        int bSteps = 48;\n        float dt = (t1 - t0) / float(bSteps);\n        float t = t0 + dt * 0.5;\n        vec3 beamAccum = vec3(0.0);\n        for (int i = 0; i < 48; i++) {\n          vec3 p = ro + rd * t;\n          float r = length(p);\n          if (r > 0.06) {\n            vec3 dir = p / r;\n            float align = abs(dot(dir, pAxis));\n            float cone = pow(smoothstep(0.93, 0.9992, align), 5.0);\n            float coreBeam = pow(smoothstep(0.988, 0.9999, align), 6.0);\n            float atten = 1.0 / (0.35 + r * r * 0.16);\n            beamAccum += (vec3(0.26, 0.68, 1.55) * cone * 0.72\n                        + vec3(1.05, 1.42, 2.1) * coreBeam * 1.45) * atten * dt;\n          }\n          t += dt;\n        }\n        col += beamAccum * pulsarBeams * 0.72;\n      }\n    }\n  }\n\n  fragColor = vec4(max(col, 0.0), 1.0);\n}";
+const FS_BRIGHT = "#version 300 es\nprecision highp float;\nin vec2 vUv;\nout vec4 fragColor;\nuniform sampler2D uScene;\nuniform vec2 uTexel;\nvoid main() {\n  vec3 c = texture(uScene, vUv).rgb;\n  float luma = dot(c, vec3(0.2126, 0.7152, 0.0722));\n  float knee = 0.45;\n  float thresh = 0.85;\n  float soft = clamp(luma - thresh + knee, 0.0, 2.0 * knee);\n  soft = (soft * soft) / (4.0 * knee + 0.0001);\n  float contrib = max(soft, luma - thresh) / max(luma, 0.0001);\n  vec3 bloom = c * clamp(contrib, 0.0, 1.4);\n\n  vec3 streak = vec3(0.0);\n  for (int i = -6; i <= 6; i++) {\n    float fi = float(i);\n    float w = exp(-fi * fi * 0.09);\n    vec3 s = texture(uScene, vUv + vec2(fi * uTexel.x * 11.0, 0.0)).rgb;\n    float sl = dot(s, vec3(0.2126, 0.7152, 0.0722));\n    streak += s * max(sl - 1.45, 0.0) / max(sl, 0.001) * w;\n  }\n  streak *= vec3(0.18, 0.38, 0.72) * 0.055;\n\n  fragColor = vec4(bloom + streak, 1.0);\n}";
+const FS_BLUR = "#version 300 es\nprecision highp float;\nin vec2 vUv;\nout vec4 fragColor;\nuniform sampler2D uTex;\nuniform vec2 uDir;\nvoid main() {\n  const float w[5] = float[5](0.227027, 0.1945946, 0.1216216, 0.054054, 0.016216);\n  vec3 sum = texture(uTex, vUv).rgb * w[0];\n  for (int i = 1; i < 5; i++) {\n    vec2 off = uDir * float(i) * 1.45;\n    sum += texture(uTex, vUv + off).rgb * w[i];\n    sum += texture(uTex, vUv - off).rgb * w[i];\n  }\n  fragColor = vec4(sum, 1.0);\n}";
+const FS_COMPOSITE = "#version 300 es\nprecision highp float;\nin vec2 vUv;\nout vec4 fragColor;\n\nuniform sampler2D uScene;\nuniform sampler2D uBloom;\nuniform vec2 uRes;\nuniform float uTime;\nuniform float uTimeScale;\nuniform float uShockDisp;\nuniform float uGwRipple;\n\nvec3 acesToneMap(vec3 x) {\n  const float a = 2.51;\n  const float b = 0.03;\n  const float c = 2.43;\n  const float d = 0.59;\n  const float e = 0.14;\n  return clamp((x * (a * x + b)) / (x * (c * x + d) + e), 0.0, 1.0);\n}\n\nvoid main() {\n  vec2 uv = vUv;\n  vec2 p = uv - 0.5;\n  float aspect = uRes.x / max(uRes.y, 1.0);\n  vec2 pa = vec2(p.x * aspect, p.y);\n  float r = length(pa);\n  float ang = atan(pa.y, pa.x);\n\n  if (uGwRipple > 0.001) {\n    float wave = sin(r * 22.0 - uTime * 5.2) * cos(2.0 * ang + uTime * 0.8) * exp(-r * 2.2);\n    uv += normalize(pa + 1e-4) * wave * uGwRipple * 0.0085;\n  }\n\n  float disp = (0.0010 + uShockDisp * 0.0105) * smoothstep(0.08, 0.85, r);\n  vec2 dir = normalize(p + 1e-5);\n  float cr = texture(uScene, uv + dir * disp).r;\n  float cg = texture(uScene, uv).g;\n  float cb = texture(uScene, uv - dir * disp).b;\n  vec3 scene = vec3(cr, cg, cb);\n\n  vec3 bloom = texture(uBloom, uv).rgb;\n  vec3 hdr = scene + bloom * 0.52;\n\n  float frozen = 1.0 - smoothstep(0.002, 0.35, uTimeScale);\n  hdr *= mix(vec3(1.0), vec3(0.95, 1.01, 1.09), frozen * 0.45);\n\n  vec3 ldr = acesToneMap(hdr * 0.94);\n\n  float vig = 1.0 - smoothstep(0.45, 1.28, r) * 0.34;\n  ldr *= vig;\n\n  ldr = pow(max(ldr, 0.0), vec3(1.0 / 2.2));\n  float dither = fract(sin(dot(gl_FragCoord.xy, vec2(12.9898, 78.233))) * 43758.5453) - 0.5;\n  ldr += dither / 255.0;\n\n  fragColor = vec4(clamp(ldr, 0.0, 1.0), 1.0);\n}";
+
+const shaderErrors = [];
+const tCompileStart = performance.now();
+
+function compileShader(type, src, label) {
+  const sh = gl.createShader(type);
+  gl.shaderSource(sh, src);
+  gl.compileShader(sh);
+  if (!gl.getShaderParameter(sh, gl.COMPILE_STATUS)) {
+    const log = gl.getShaderInfoLog(sh) || "unknown error";
+    shaderErrors.push(label + ": " + log);
+    console.error("Shader compile error (" + label + "):", log);
+  }
+  return sh;
+}
+
+function linkProgram(vsSrc, fsSrc, label) {
+  const vs = compileShader(gl.VERTEX_SHADER, vsSrc, label + ".vs");
+  const fs = compileShader(gl.FRAGMENT_SHADER, fsSrc, label + ".fs");
+  const p = gl.createProgram();
+  gl.attachShader(p, vs);
+  gl.attachShader(p, fs);
+  gl.linkProgram(p);
+  if (!gl.getProgramParameter(p, gl.LINK_STATUS)) {
+    const log = gl.getProgramInfoLog(p) || "unknown link error";
+    shaderErrors.push(label + " link: " + log);
+    console.error("Program link error (" + label + "):", log);
+  }
+  gl.deleteShader(vs);
+  gl.deleteShader(fs);
+  return p;
+}
+
+const progScene = linkProgram(VS_FULLSCREEN, FS_SCENE, "scene");
+const progBright = linkProgram(VS_FULLSCREEN, FS_BRIGHT, "bright");
+const progBlur = linkProgram(VS_FULLSCREEN, FS_BLUR, "blur");
+const progComposite = linkProgram(VS_FULLSCREEN, FS_COMPOSITE, "composite");
+const shaderCompileMs = performance.now() - tCompileStart;
+
+const vao = gl.createVertexArray();
+gl.bindVertexArray(vao);
+
+const U_SCENE = {
+  uNoise3D: gl.getUniformLocation(progScene, "uNoise3D"),
+  uRes: gl.getUniformLocation(progScene, "uRes"),
+  uTime: gl.getUniformLocation(progScene, "uTime"),
+  uRealTime: gl.getUniformLocation(progScene, "uRealTime"),
+  uTimeScale: gl.getUniformLocation(progScene, "uTimeScale"),
+  uQuality: gl.getUniformLocation(progScene, "uQuality"),
+  uCamPos: gl.getUniformLocation(progScene, "uCamPos"),
+  uCamRight: gl.getUniformLocation(progScene, "uCamRight"),
+  uCamUp: gl.getUniformLocation(progScene, "uCamUp"),
+  uCamFwd: gl.getUniformLocation(progScene, "uCamFwd"),
+};
+const U_BRIGHT = {
+  uScene: gl.getUniformLocation(progBright, "uScene"),
+  uTexel: gl.getUniformLocation(progBright, "uTexel"),
+};
+const U_BLUR = {
+  uTex: gl.getUniformLocation(progBlur, "uTex"),
+  uDir: gl.getUniformLocation(progBlur, "uDir"),
+};
+const U_COMP = {
+  uScene: gl.getUniformLocation(progComposite, "uScene"),
+  uBloom: gl.getUniformLocation(progComposite, "uBloom"),
+  uRes: gl.getUniformLocation(progComposite, "uRes"),
+  uTime: gl.getUniformLocation(progComposite, "uTime"),
+  uTimeScale: gl.getUniformLocation(progComposite, "uTimeScale"),
+  uShockDisp: gl.getUniformLocation(progComposite, "uShockDisp"),
+  uGwRipple: gl.getUniformLocation(progComposite, "uGwRipple"),
+};
+
+function createTarget(w, h) {
+  const tex = gl.createTexture();
+  gl.bindTexture(gl.TEXTURE_2D, tex);
+  const internalFmt = useHDR ? gl.RGBA16F : gl.RGBA8;
+  const type = useHDR ? gl.HALF_FLOAT : gl.UNSIGNED_BYTE;
+  const filter = (!useHDR || extFloatLinear) ? gl.LINEAR : gl.NEAREST;
+  gl.texImage2D(gl.TEXTURE_2D, 0, internalFmt, w, h, 0, gl.RGBA, type, null);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, filter);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, filter);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+
+  const fbo = gl.createFramebuffer();
+  gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
+  gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0);
+  return { tex, fbo, w, h };
+}
+
+function destroyTarget(t) {
+  if (!t) return;
+  gl.deleteTexture(t.tex);
+  gl.deleteFramebuffer(t.fbo);
+}
+
+let sceneTarget = null;
+let bloomA = null;
+let bloomB = null;
+
+const maxDpr = isMobile ? 1.15 : 1.5;
+let renderScale = Math.min(window.devicePixelRatio || 1, maxDpr);
+let quality = isMobile ? 0.72 : 0.92;
+let fbW = 1, fbH = 1;
+
+function resizeTargets(force) {
+  const cssW = Math.max(1, window.innerWidth);
+  const cssH = Math.max(1, window.innerHeight);
+  const w = Math.max(160, Math.round(cssW * renderScale));
+  const h = Math.max(120, Math.round(cssH * renderScale));
+  if (!force && w === fbW && h === fbH && sceneTarget) return;
+  fbW = w;
+  fbH = h;
+  canvas.width = w;
+  canvas.height = h;
+  destroyTarget(sceneTarget);
+  destroyTarget(bloomA);
+  destroyTarget(bloomB);
+  sceneTarget = createTarget(w, h);
+  const bw = Math.max(80, w >> 1);
+  const bh = Math.max(60, h >> 1);
+  bloomA = createTarget(bw, bh);
+  bloomB = createTarget(bw, bh);
+}
+
+resizeTargets(true);
+window.addEventListener("resize", () => resizeTargets(false));
+
+class SupernovaAudio {
+  constructor() {
+    this.ctx = null;
+    this.started = false;
+    this.shockTriggered = false;
+    this.lastPulsePhase = 0;
+  }
+
+  unlock() {
+    if (this.started) {
+      if (this.ctx && this.ctx.state === "suspended") this.ctx.resume().catch(() => {});
+      return;
+    }
+    const AC = window.AudioContext || window.webkitAudioContext;
+    if (!AC) return;
+    try {
+      this.ctx = new AC();
+      this.started = true;
+      this._buildGraph();
+    } catch (_) {
+      this.started = false;
+    }
+  }
+
+  _makeNoiseBuffer(seconds) {
+    const sr = this.ctx.sampleRate;
+    const len = Math.floor(sr * seconds);
+    const buf = this.ctx.createBuffer(2, len, sr);
+    for (let ch = 0; ch < 2; ch++) {
+      const d = buf.getChannelData(ch);
+      let b0 = 0, b1 = 0, b2 = 0;
+      for (let i = 0; i < len; i++) {
+        const w = Math.random() * 2 - 1;
+        b0 = 0.997 * b0 + w * 0.029;
+        b1 = 0.985 * b1 + w * 0.032;
+        b2 = 0.950 * b2 + w * 0.048;
+        d[i] = (b0 + b1 + b2 + w * 0.06) * 0.45;
+      }
+    }
+    return buf;
+  }
+
+  _makeImpulseResponse(seconds) {
+    const sr = this.ctx.sampleRate;
+    const len = Math.floor(sr * seconds);
+    const buf = this.ctx.createBuffer(2, len, sr);
+    for (let ch = 0; ch < 2; ch++) {
+      const d = buf.getChannelData(ch);
+      for (let i = 0; i < len; i++) {
+        const env = Math.pow(1 - i / len, 2.8);
+        d[i] = (Math.random() * 2 - 1) * env * 0.42;
+      }
+    }
+    return buf;
+  }
+
+  _buildGraph() {
+    const ctx = this.ctx;
+    this.master = ctx.createGain();
+    this.master.gain.value = 0.55;
+
+    this.btFilter = ctx.createBiquadFilter();
+    this.btFilter.type = "lowpass";
+    this.btFilter.frequency.value = 18000;
+    this.btFilter.Q.value = 0.8;
+
+    this.convolver = ctx.createConvolver();
+    this.convolver.buffer = this._makeImpulseResponse(3.2);
+    this.wetGain = ctx.createGain();
+    this.wetGain.gain.value = 0.32;
+    this.dryGain = ctx.createGain();
+    this.dryGain.gain.value = 0.82;
+
+    this.btFilter.connect(this.dryGain);
+    this.btFilter.connect(this.convolver);
+    this.convolver.connect(this.wetGain);
+    this.dryGain.connect(this.master);
+    this.wetGain.connect(this.master);
+    this.master.connect(ctx.destination);
+
+    this.droneOsc1 = ctx.createOscillator();
+    this.droneOsc1.type = "sawtooth";
+    this.droneOsc1.frequency.value = 38;
+    this.droneOsc2 = ctx.createOscillator();
+    this.droneOsc2.type = "triangle";
+    this.droneOsc2.frequency.value = 57.3;
+
+    this.droneFilter = ctx.createBiquadFilter();
+    this.droneFilter.type = "lowpass";
+    this.droneFilter.frequency.value = 135;
+    this.droneFilter.Q.value = 2.4;
+
+    this.droneGain = ctx.createGain();
+    this.droneGain.gain.value = 0.24;
+
+    this.droneOsc1.connect(this.droneFilter);
+    this.droneOsc2.connect(this.droneFilter);
+    this.droneFilter.connect(this.droneGain);
+    this.droneGain.connect(this.btFilter);
+    this.droneOsc1.start();
+    this.droneOsc2.start();
+
+    this.noiseSrc = ctx.createBufferSource();
+    this.noiseSrc.buffer = this._makeNoiseBuffer(6.0);
+    this.noiseSrc.loop = true;
+
+    this.plasmaFilter = ctx.createBiquadFilter();
+    this.plasmaFilter.type = "bandpass";
+    this.plasmaFilter.frequency.value = 210;
+    this.plasmaFilter.Q.value = 1.1;
+
+    this.plasmaGain = ctx.createGain();
+    this.plasmaGain.gain.value = 0.16;
+
+    this.noiseSrc.connect(this.plasmaFilter);
+    this.plasmaFilter.connect(this.plasmaGain);
+    this.plasmaGain.connect(this.btFilter);
+    this.noiseSrc.start();
+
+    this.jetFilter = ctx.createBiquadFilter();
+    this.jetFilter.type = "bandpass";
+    this.jetFilter.frequency.value = 520;
+    this.jetFilter.Q.value = 2.8;
+    this.jetGain = ctx.createGain();
+    this.jetGain.gain.value = 0.0;
+    this.noiseSrc.connect(this.jetFilter);
+    this.jetFilter.connect(this.jetGain);
+    this.jetGain.connect(this.btFilter);
+  }
+
+  _triggerShockBloom() {
+    if (!this.ctx) return;
+    const ctx = this.ctx;
+    const now = ctx.currentTime;
+    const osc = ctx.createOscillator();
+    const g = ctx.createGain();
+    osc.type = "sine";
+    osc.frequency.setValueAtTime(92, now);
+    osc.frequency.exponentialRampToValueAtTime(22, now + 2.6);
+    g.gain.setValueAtTime(0.001, now);
+    g.gain.linearRampToValueAtTime(0.75, now + 0.04);
+    g.gain.exponentialRampToValueAtTime(0.001, now + 3.4);
+    osc.connect(g);
+    g.connect(this.btFilter);
+    osc.start(now);
+    osc.stop(now + 3.5);
+  }
+
+  _triggerPulsarTick(intensity, timeScale) {
+    if (!this.ctx || intensity < 0.02) return;
+    const ctx = this.ctx;
+    const now = ctx.currentTime;
+    const osc = ctx.createOscillator();
+    const bp = ctx.createBiquadFilter();
+    const g = ctx.createGain();
+    const pitchWarp = 0.35 + 0.65 * Math.pow(timeScale, 0.25);
+    osc.type = "triangle";
+    osc.frequency.setValueAtTime(680 * pitchWarp, now);
+    osc.frequency.exponentialRampToValueAtTime(190 * pitchWarp, now + 0.032);
+    bp.type = "bandpass";
+    bp.frequency.value = 1150 * pitchWarp;
+    bp.Q.value = 3.2;
+    g.gain.setValueAtTime(0.001, now);
+    g.gain.linearRampToValueAtTime(0.18 * intensity, now + 0.003);
+    g.gain.exponentialRampToValueAtTime(0.0008, now + 0.045);
+    osc.connect(bp);
+    bp.connect(g);
+    g.connect(this.btFilter);
+    osc.start(now);
+    osc.stop(now + 0.05);
+  }
+
+  update(T, timeScale) {
+    if (!this.started || !this.ctx || this.ctx.state !== "running") return;
+    const now = this.ctx.currentTime;
+
+    const btWarp = Math.pow(Math.max(timeScale, 0.002), 0.28);
+    const btCutoff = 160 + 17840 * Math.pow(Math.max(timeScale, 0.002), 0.62);
+    this.btFilter.frequency.setTargetAtTime(btCutoff, now, 0.06);
+    this.wetGain.gain.setTargetAtTime(0.32 + (1.0 - btWarp) * 0.45, now, 0.08);
+
+    const implosion = Math.max(0, Math.min(1, (T - 42.0) / 9.4)) * (T < 51.5 ? 1 : 0);
+    const suctionSilence = Math.max(0, Math.min(1, (T - 48.5) / 2.8)) * (T < 51.5 ? 1 : 0);
+    const shockBloom = T >= 51.4 && T < 110.0 ? Math.exp(-Math.max(0, T - 52.0) * 0.045) : 0;
+    const jetAmt = T >= 100.0 && T <= 170.0 ? Math.sin(Math.min(1, Math.max(0, (T - 100.0) / 70.0)) * Math.PI) : 0;
+    const pulsarAmt = T >= 145.0 && T <= 205.0 ? Math.min(1, (T - 145.0) / 15.0) * Math.min(1, (205.0 - T) / 6.0) : 0;
+
+    const baseFreq = (38.0 - implosion * 16.0 + shockBloom * 14.0) * btWarp;
+    this.droneOsc1.frequency.setTargetAtTime(Math.max(14, baseFreq), now, 0.08);
+    this.droneOsc2.frequency.setTargetAtTime(Math.max(21, baseFreq * 1.508), now, 0.08);
+
+    const droneVol = (0.24 * (1.0 - suctionSilence * 0.82) + shockBloom * 0.22) * (0.45 + 0.55 * btWarp);
+    this.droneGain.gain.setTargetAtTime(droneVol, now, 0.06);
+    this.droneFilter.frequency.setTargetAtTime((135 - implosion * 75 + shockBloom * 320) * btWarp, now, 0.08);
+
+    if (T >= 51.4 && T < 53.0 && !this.shockTriggered) {
+      this.shockTriggered = true;
+      this._triggerShockBloom();
+    } else if (T < 45.0) {
+      this.shockTriggered = false;
+    }
+
+    const plasmaVol = (0.14 * (1.0 - suctionSilence * 0.9) + shockBloom * 0.42 + pulsarAmt * 0.08);
+    this.plasmaGain.gain.setTargetAtTime(plasmaVol, now, 0.06);
+    this.plasmaFilter.frequency.setTargetAtTime((200 + shockBloom * 950 + Math.sin(T * 0.7) * 55) * btWarp, now, 0.08);
+
+    this.jetGain.gain.setTargetAtTime(jetAmt * 0.28, now, 0.1);
+    this.jetFilter.frequency.setTargetAtTime((480 + Math.sin(T * 1.3) * 180) * btWarp, now, 0.08);
+
+    if (pulsarAmt > 0.02) {
+      const pulsePhase = (T * 11.5) % 1.0;
+      if (pulsePhase < this.lastPulsePhase) {
+        this._triggerPulsarTick(pulsarAmt, timeScale);
+      }
+      this.lastPulsePhase = pulsePhase;
+    }
+  }
+}
+
+const audio = new SupernovaAudio();
+
+const urlParams = new URLSearchParams(window.location.search);
+let simTime = parseFloat(urlParams.get("t") || "0");
+if (!Number.isFinite(simTime)) simTime = 0;
+
+let realTime = 0;
+let timeScale = 1.0;
+let isHolding = false;
+let holdPointerId = null;
+let keyHold = false;
+let manualPaused = false;
+
+const cam = {
+  yaw: 0.35,
+  pitch: 0.18,
+  dist: 5.2,
+  targetYaw: 0.35,
+  targetPitch: 0.18,
+  targetDist: 5.2,
+  parallaxX: 0,
+  parallaxY: 0,
+};
+
+let dragging = false;
+let lastX = 0, lastY = 0;
+const pointers = new Map();
+let pinchStartDist = 0;
+let pinchStartCamDist = 5.2;
+
+function engageHold(active) {
+  isHolding = active;
+  canvas.classList.toggle("held", active || keyHold);
+}
+
+canvas.addEventListener("pointerdown", (e) => {
+  dismissHint();
+  audio.unlock();
+  canvas.setPointerCapture?.(e.pointerId);
+  pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+
+  if (pointers.size === 1) {
+    dragging = true;
+    holdPointerId = e.pointerId;
+    lastX = e.clientX;
+    lastY = e.clientY;
+    engageHold(true);
+  } else if (pointers.size === 2) {
+    const pts = Array.from(pointers.values());
+    pinchStartDist = Math.hypot(pts[0].x - pts[1].x, pts[0].y - pts[1].y);
+    pinchStartCamDist = cam.targetDist;
+  }
+});
+
+canvas.addEventListener("pointermove", (e) => {
+  const nx = (e.clientX / Math.max(window.innerWidth, 1)) * 2 - 1;
+  const ny = (e.clientY / Math.max(window.innerHeight, 1)) * 2 - 1;
+  cam.parallaxX = nx * 0.22;
+  cam.parallaxY = -ny * 0.16;
+
+  if (pointers.has(e.pointerId)) {
+    pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+  }
+
+  if (pointers.size === 2 && pinchStartDist > 10) {
+    const pts = Array.from(pointers.values());
+    const d = Math.hypot(pts[0].x - pts[1].x, pts[0].y - pts[1].y);
+    const ratio = pinchStartDist / Math.max(d, 10);
+    cam.targetDist = Math.max(0.55, Math.min(11.5, pinchStartCamDist * ratio));
+    return;
+  }
+
+  if (dragging && e.pointerId === holdPointerId) {
+    const dx = e.clientX - lastX;
+    const dy = e.clientY - lastY;
+    lastX = e.clientX;
+    lastY = e.clientY;
+    cam.targetYaw -= dx * 0.0055;
+    cam.targetPitch = Math.max(-1.38, Math.min(1.38, cam.targetPitch + dy * 0.005));
+  }
+});
+
+function releasePointer(e) {
+  pointers.delete(e.pointerId);
+  if (e.pointerId === holdPointerId) {
+    dragging = false;
+    holdPointerId = null;
+    engageHold(false);
+  }
+}
+canvas.addEventListener("pointerup", releasePointer);
+canvas.addEventListener("pointercancel", releasePointer);
+
+canvas.addEventListener("wheel", (e) => {
+  e.preventDefault();
+  dismissHint();
+  audio.unlock();
+  cam.targetDist = Math.max(0.55, Math.min(11.5, cam.targetDist * (1.0 + e.deltaY * 0.0011)));
+}, { passive: false });
+
+const keys = new Set();
+window.addEventListener("keydown", (e) => {
+  dismissHint();
+  audio.unlock();
+  keys.add(e.code);
+  if (e.code === "Space") {
+    e.preventDefault();
+    keyHold = true;
+    canvas.classList.add("held");
+  }
+});
+window.addEventListener("keyup", (e) => {
+  keys.delete(e.code);
+  if (e.code === "Space") {
+    keyHold = false;
+    canvas.classList.toggle("held", isHolding);
+  }
+});
+
+let frameCount = 0;
+let avgFrameMs = 16.6;
+let lastAdaptTime = performance.now();
+let lastFrameTs = performance.now();
+
+function phaseNameFor(t) {
+  const T = ((t % 210) + 210) % 210;
+  if (T < 42) return "Boiling Red Supergiant";
+  if (T < 58) return "Core-Collapse & Neutrino Flash";
+  if (T < 105) return "Relativistic Shock-Breakout";
+  if (T < 155) return "Polar Jets & Gravitational Lensing";
+  return "Millisecond Pulsar Cathedral";
+}
+
+function updateAndRender(dtReal, dtSimOverride) {
+  realTime += dtReal;
+
+  const yawSpeed = 1.15 * dtReal;
+  const distSpeed = 2.8 * dtReal;
+  if (keys.has("ArrowLeft") || keys.has("KeyA")) cam.targetYaw += yawSpeed;
+  if (keys.has("ArrowRight") || keys.has("KeyD")) cam.targetYaw -= yawSpeed;
+  if (keys.has("ArrowUp") || keys.has("KeyW")) cam.targetDist = Math.max(0.55, cam.targetDist - distSpeed);
+  if (keys.has("ArrowDown") || keys.has("KeyS")) cam.targetDist = Math.min(11.5, cam.targetDist + distSpeed);
+  if (keys.has("KeyQ")) cam.targetPitch = Math.max(-1.38, cam.targetPitch - yawSpeed * 0.7);
+  if (keys.has("KeyE")) cam.targetPitch = Math.min(1.38, cam.targetPitch + yawSpeed * 0.7);
+
+  const wantFreeze = isHolding || keyHold;
+  const targetTS = wantFreeze ? 0.002 : 1.0;
+  const rampRate = wantFreeze ? 11.0 : 4.5;
+  timeScale += (targetTS - timeScale) * (1.0 - Math.exp(-rampRate * dtReal));
+  if (wantFreeze && timeScale < 0.003) timeScale = 0.002;
+
+  if (typeof dtSimOverride === "number") {
+    simTime = (simTime + dtSimOverride) % 210.0;
+  } else {
+    simTime = (simTime + dtReal * timeScale) % 210.0;
+  }
+
+  if (!dragging && dtSimOverride === undefined) {
+    cam.targetYaw += dtReal * 0.032;
+  }
+
+  const damp = 1.0 - Math.exp(-7.5 * dtReal);
+  cam.yaw += (cam.targetYaw - cam.yaw) * damp;
+  cam.pitch += (cam.targetPitch - cam.pitch) * damp;
+  cam.dist += (cam.targetDist - cam.dist) * damp;
+
+  const effYaw = cam.yaw + (dtSimOverride === undefined ? cam.parallaxX : 0);
+  const effPitch = Math.max(-1.42, Math.min(1.42, cam.pitch + (dtSimOverride === undefined ? cam.parallaxY : 0)));
+
+  const cp = Math.cos(effPitch), sp = Math.sin(effPitch);
+  const cy = Math.cos(effYaw), sy = Math.sin(effYaw);
+  const camPos = [cam.dist * cp * sy, cam.dist * sp, cam.dist * cp * cy];
+  const fwdLen = Math.hypot(camPos[0], camPos[1], camPos[2]) || 1;
+  const fwd = [-camPos[0] / fwdLen, -camPos[1] / fwdLen, -camPos[2] / fwdLen];
+  const upRef = [0, 1, 0];
+  let rx = fwd[1] * upRef[2] - fwd[2] * upRef[1];
+  let ry = fwd[2] * upRef[0] - fwd[0] * upRef[2];
+  let rz = fwd[0] * upRef[1] - fwd[1] * upRef[0];
+  const rLen = Math.hypot(rx, ry, rz) || 1;
+  rx /= rLen; ry /= rLen; rz /= rLen;
+  const ux = ry * fwd[2] - rz * fwd[1];
+  const uy = rz * fwd[0] - rx * fwd[2];
+  const uz = rx * fwd[1] - ry * fwd[0];
+
+  const T = ((simTime % 210) + 210) % 210;
+  const flashDisp = Math.exp(-Math.pow((T - 52.3) / 3.2, 2.0));
+  const expAge = Math.max(0, T - 51.8);
+  const shockR = 0.85 + 7.6 * (1.0 - Math.exp(-Math.pow(expAge / 28.0, 0.78)));
+  const shockPassDisp = T > 52.0 && T < 120.0 ? Math.exp(-Math.pow((cam.dist - shockR) / 1.1, 2.0)) * 0.85 : 0;
+  const shockDisp = Math.min(1.25, flashDisp + shockPassDisp);
+  const gwRipple = (T > 51.5 && T < 68.0 ? Math.exp(-(T - 51.5) * 0.16) * 0.85 : 0)
+                 + (T > 104.0 && T < 164.0 ? Math.sin(Math.min(1, (T - 104.0) / 60.0) * Math.PI) * 0.95 : 0);
+
+  audio.update(T, timeScale);
+
+  gl.bindFramebuffer(gl.FRAMEBUFFER, sceneTarget.fbo);
+  gl.viewport(0, 0, sceneTarget.w, sceneTarget.h);
+  gl.useProgram(progScene);
+  gl.activeTexture(gl.TEXTURE0);
+  gl.bindTexture(gl.TEXTURE_3D, tex3D);
+  gl.uniform1i(U_SCENE.uNoise3D, 0);
+  gl.uniform2f(U_SCENE.uRes, sceneTarget.w, sceneTarget.h);
+  gl.uniform1f(U_SCENE.uTime, T);
+  gl.uniform1f(U_SCENE.uRealTime, realTime);
+  gl.uniform1f(U_SCENE.uTimeScale, timeScale);
+  gl.uniform1f(U_SCENE.uQuality, quality);
+  gl.uniform3f(U_SCENE.uCamPos, camPos[0], camPos[1], camPos[2]);
+  gl.uniform3f(U_SCENE.uCamRight, rx, ry, rz);
+  gl.uniform3f(U_SCENE.uCamUp, ux, uy, uz);
+  gl.uniform3f(U_SCENE.uCamFwd, fwd[0], fwd[1], fwd[2]);
+  gl.drawArrays(gl.TRIANGLES, 0, 3);
+
+  gl.bindFramebuffer(gl.FRAMEBUFFER, bloomA.fbo);
+  gl.viewport(0, 0, bloomA.w, bloomA.h);
+  gl.useProgram(progBright);
+  gl.activeTexture(gl.TEXTURE0);
+  gl.bindTexture(gl.TEXTURE_2D, sceneTarget.tex);
+  gl.uniform1i(U_BRIGHT.uScene, 0);
+  gl.uniform2f(U_BRIGHT.uTexel, 1.0 / bloomA.w, 1.0 / bloomA.h);
+  gl.drawArrays(gl.TRIANGLES, 0, 3);
+
+  gl.bindFramebuffer(gl.FRAMEBUFFER, bloomB.fbo);
+  gl.viewport(0, 0, bloomB.w, bloomB.h);
+  gl.useProgram(progBlur);
+  gl.activeTexture(gl.TEXTURE0);
+  gl.bindTexture(gl.TEXTURE_2D, bloomA.tex);
+  gl.uniform1i(U_BLUR.uTex, 0);
+  gl.uniform2f(U_BLUR.uDir, 1.0 / bloomB.w, 0.0);
+  gl.drawArrays(gl.TRIANGLES, 0, 3);
+
+  gl.bindFramebuffer(gl.FRAMEBUFFER, bloomA.fbo);
+  gl.viewport(0, 0, bloomA.w, bloomA.h);
+  gl.bindTexture(gl.TEXTURE_2D, bloomB.tex);
+  gl.uniform2f(U_BLUR.uDir, 0.0, 1.0 / bloomA.h);
+  gl.drawArrays(gl.TRIANGLES, 0, 3);
+
+  gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+  gl.viewport(0, 0, fbW, fbH);
+  gl.useProgram(progComposite);
+  gl.activeTexture(gl.TEXTURE0);
+  gl.bindTexture(gl.TEXTURE_2D, sceneTarget.tex);
+  gl.uniform1i(U_COMP.uScene, 0);
+  gl.activeTexture(gl.TEXTURE1);
+  gl.bindTexture(gl.TEXTURE_2D, bloomA.tex);
+  gl.uniform1i(U_COMP.uBloom, 1);
+  gl.uniform2f(U_COMP.uRes, fbW, fbH);
+  gl.uniform1f(U_COMP.uTime, T);
+  gl.uniform1f(U_COMP.uTimeScale, timeScale);
+  gl.uniform1f(U_COMP.uShockDisp, shockDisp);
+  gl.uniform1f(U_COMP.uGwRipple, gwRipple);
+  gl.drawArrays(gl.TRIANGLES, 0, 3);
+
+  frameCount++;
+}
+
+function tick(now) {
+  requestAnimationFrame(tick);
+  if (manualPaused) return;
+  const dtMs = Math.min(100, Math.max(1, now - lastFrameTs));
+  lastFrameTs = now;
+  avgFrameMs = avgFrameMs * 0.9 + dtMs * 0.1;
+
+  if (frameCount > 10 && now - lastAdaptTime > 450) {
+    if (avgFrameMs > 28.0 && renderScale > 0.52) {
+      renderScale = Math.max(0.5, renderScale - 0.08);
+      quality = Math.max(0.55, quality - 0.06);
+      resizeTargets(false);
+      lastAdaptTime = now;
+    } else if (avgFrameMs < 14.5 && renderScale < maxDpr) {
+      renderScale = Math.min(maxDpr, renderScale + 0.05);
+      quality = Math.min(isMobile ? 0.85 : 1.0, quality + 0.04);
+      resizeTargets(false);
+      lastAdaptTime = now;
+    }
+  }
+
+  updateAndRender(dtMs * 0.001);
+}
+
+requestAnimationFrame(tick);
+
+window.__star = {
+  setTime(sec) { simTime = ((sec % 210) + 210) % 210; },
+  setHold(v) { engageHold(Boolean(v)); keyHold = Boolean(v); if (v) timeScale = 0.002; else timeScale = 1.0; },
+  setCamera(yaw, pitch, dist) {
+    cam.yaw = cam.targetYaw = yaw;
+    cam.pitch = cam.targetPitch = pitch;
+    cam.dist = cam.targetDist = dist;
+  },
+  setQuality(scale, q) {
+    renderScale = scale;
+    if (typeof q === "number") quality = q;
+    resizeTargets(true);
+  },
+  dismissHint() { dismissHint(); },
+  pauseLoop(v) { manualPaused = Boolean(v); },
+  stepFrame(dtSim, dtReal) { updateAndRender(dtReal || (1 / 30), dtSim); },
+  getStats() {
+    return {
+      shaderCompileMs: Math.round(shaderCompileMs * 100) / 100,
+      noiseGenMs: Math.round(noiseGenMs * 100) / 100,
+      passCount: 4,
+      tex3DSize: TEX3D_SIZE,
+      hdrFloat: useHDR,
+      width: fbW,
+      height: fbH,
+      renderScale: Math.round(renderScale * 1000) / 1000,
+      quality: Math.round(quality * 100) / 100,
+      simTime: Math.round(simTime * 100) / 100,
+      timeScale: Math.round(timeScale * 10000) / 10000,
+      phaseName: phaseNameFor(simTime),
+      frameCount,
+      avgFrameMs: Math.round(avgFrameMs * 100) / 100,
+      errors: shaderErrors.slice(),
+    };
+  },
+};
+})();
+</script>
+</body>
+</html>
